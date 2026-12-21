@@ -308,6 +308,9 @@ pub(super) struct BrokerArgs {
     /// Optional operator noVNC/RDP URL included in human-intervention alerts.
     #[arg(long)]
     pub(super) novnc_url: Option<String>,
+    /// Optional UDP port for encrypted LAN broker discovery (default 41828 on non-loopback binds; 0 disables; env: GEMRELAY_BROKER_LAN_DISCOVERY_PORT).
+    #[arg(long = "lan-discovery-port")]
+    pub(super) lan_discovery_port: Option<u16>,
 }
 
 #[derive(Args)]

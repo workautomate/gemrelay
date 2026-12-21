@@ -954,6 +954,14 @@ async fn main() {
                     .unwrap_or(600),
                 notify_webhook: args.notify_webhook.or(file_cfg.notify_webhook),
                 novnc_url: args.novnc_url.or(file_cfg.novnc_url),
+                lan_discovery_port: args
+                    .lan_discovery_port
+                    .or_else(|| {
+                        std::env::var("GEMRELAY_BROKER_LAN_DISCOVERY_PORT")
+                            .ok()
+                            .and_then(|v| v.trim().parse::<u16>().ok())
+                    })
+                    .or(file_cfg.lan_discovery_port),
             };
             if let Err(error) = gemrelay::broker::run_broker_server(config).await {
                 eprintln!("gemrelay broker: {error}");

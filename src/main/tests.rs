@@ -269,6 +269,34 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
         .await;
     assert!(resp5.starts_with("HTTP/1.1 200"), "resp5: {resp5}");
 
+    // 5b. Valid key + MCP 2026-07-28 server/discover & tools/list -> 200 with modern fields
+    let discover_body = r#"{"jsonrpc":"2.0","id":10,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+    let resp5b = send_raw_http(
+        addr,
+        &format!(
+            "POST /mcp/{key_str} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\nContent-Length: {}\r\n\r\n{discover_body}",
+            discover_body.len()
+        ),
+    )
+    .await;
+    assert!(resp5b.starts_with("HTTP/1.1 200"), "resp5b: {resp5b}");
+    assert!(resp5b.contains("\"supportedVersions\""), "resp5b: {resp5b}");
+    assert!(resp5b.contains("\"resultType\":\"complete\""), "resp5b: {resp5b}");
+
+    let modern_list_body = r#"{"jsonrpc":"2.0","id":11,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+    let resp5c = send_raw_http(
+        addr,
+        &format!(
+            "POST /mcp/{key_str} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\nContent-Length: {}\r\n\r\n{modern_list_body}",
+            modern_list_body.len()
+        ),
+    )
+    .await;
+    assert!(resp5c.starts_with("HTTP/1.1 200"), "resp5c: {resp5c}");
+    assert!(resp5c.contains("\"ttlMs\":0"), "resp5c: {resp5c}");
+    assert!(resp5c.contains("\"cacheScope\":\"private\""), "resp5c: {resp5c}");
+    assert!(resp5c.contains("\"resultType\":\"complete\""), "resp5c: {resp5c}");
+
     // 6. GET /health isolation checks
     let resp6a = send_raw_http(
             addr,

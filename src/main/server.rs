@@ -575,20 +575,25 @@ async fn modern_mcp_compat(
 
     let body_mentions_modern = header_is_modern
         || header_is_discover
-        || bytes.windows(b"server/discover".len()).any(|w| w == b"server/discover")
-        || bytes.windows(b"2026-07-28".len()).any(|w| w == b"2026-07-28");
+        || bytes
+            .windows(b"server/discover".len())
+            .any(|w| w == b"server/discover")
+        || bytes
+            .windows(b"2026-07-28".len())
+            .any(|w| w == b"2026-07-28");
 
     if !body_mentions_modern {
         let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
         return next.run(req).await;
     }
 
-    let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
+    let mut parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
     let rpc_method = parsed
         .as_ref()
         .and_then(|v| v.get("method"))
         .and_then(Value::as_str)
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_owned();
     let meta_is_modern = parsed
         .as_ref()
         .and_then(|v| v.get("params"))
@@ -635,15 +640,35 @@ async fn modern_mcp_compat(
             .expect("valid discover JSON response");
     }
 
-    // Rewrite modern header to latest rmcp-supported version for downstream dispatch,
-    // then enrich the JSON-RPC result with 2026-07-28 required fields.
+    // Rewrite modern header and `_meta` protocol tags to `2025-11-25` so downstream rmcp
+    // validates header/body consistency cleanly, then enrich the JSON-RPC result with
+    // `2026-07-28` required fields.
     if header_is_modern {
         parts.headers.insert(
             axum::http::HeaderName::from_static("mcp-protocol-version"),
             axum::http::HeaderValue::from_static("2025-11-25"),
         );
     }
-    let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+    parts.headers.remove("mcp-method");
+    parts.headers.remove("mcp-name");
+    let forwarded_bytes = if let Some(val) = parsed.as_mut()
+        && let Some(meta) = val
+            .get_mut("params")
+            .and_then(|p| p.get_mut("_meta"))
+            .and_then(Value::as_object_mut)
+    {
+        meta.remove("io.modelcontextprotocol/protocolVersion");
+        meta.remove("io.modelcontextprotocol/clientCapabilities");
+        let rewritten = serde_json::to_vec(val).unwrap_or_else(|_| bytes.to_vec());
+        parts.headers.insert(
+            axum::http::header::CONTENT_LENGTH,
+            axum::http::HeaderValue::from(rewritten.len()),
+        );
+        axum::body::Bytes::from(rewritten)
+    } else {
+        bytes
+    };
+    let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(forwarded_bytes));
     let response = next.run(req).await;
     let is_json = response
         .headers()
@@ -658,7 +683,10 @@ async fn modern_mcp_compat(
         return axum::response::Response::from_parts(resp_parts, axum::body::Body::empty());
     };
     let Ok(mut resp_json) = serde_json::from_slice::<Value>(&resp_bytes) else {
-        return axum::response::Response::from_parts(resp_parts, axum::body::Body::from(resp_bytes));
+        return axum::response::Response::from_parts(
+            resp_parts,
+            axum::body::Body::from(resp_bytes),
+        );
     };
     if let Some(result_obj) = resp_json.get_mut("result").and_then(Value::as_object_mut) {
         result_obj.insert("resultType".into(), Value::String("complete".into()));
@@ -683,7 +711,9 @@ async fn modern_mcp_compat(
             );
         }
         let updated = serde_json::to_vec(&resp_json).unwrap_or_else(|_| resp_bytes.to_vec());
-        resp_parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+        resp_parts
+            .headers
+            .remove(axum::http::header::CONTENT_LENGTH);
         return axum::response::Response::from_parts(resp_parts, axum::body::Body::from(updated));
     }
     axum::response::Response::from_parts(resp_parts, axum::body::Body::from(resp_bytes))

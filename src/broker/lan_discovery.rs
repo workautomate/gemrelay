@@ -253,11 +253,7 @@ pub async fn discover_lan_broker_at(
 }
 
 /// Broadcast an encrypted LAN discovery query on `255.255.255.255:<udp_port>`.
-pub async fn discover_lan_broker(
-    token: &str,
-    udp_port: u16,
-    timeout: Duration,
-) -> Option<String> {
+pub async fn discover_lan_broker(token: &str, udp_port: u16, timeout: Duration) -> Option<String> {
     if udp_port == 0 {
         return None;
     }

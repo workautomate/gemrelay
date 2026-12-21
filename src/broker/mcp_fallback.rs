@@ -25,6 +25,61 @@ use super::protocol::BrokerErrorBody;
 
 /// Prefix for synthetic `Mcp-Session-Id` headers issued by the broker fallback handler.
 pub const HUB_FALLBACK_SESSION_PREFIX: &str = "hub-fallback-";
+/// Modern MCP protocol version supported alongside classic versions.
+pub const MCP_MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
+/// Ordered list of supported MCP protocol versions.
+pub const MCP_SUPPORTED_VERSIONS: [&str; 4] = [
+    MCP_MODERN_PROTOCOL_VERSION,
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+];
+
+fn is_modern_mcp_request(headers: &HeaderMap, req: &Value) -> bool {
+    if headers
+        .get("mcp-protocol-version")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == MCP_MODERN_PROTOCOL_VERSION)
+    {
+        return true;
+    }
+    if req.get("method").and_then(Value::as_str) == Some("server/discover") {
+        return true;
+    }
+    req.get("params")
+        .and_then(|p| p.get("_meta"))
+        .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"))
+        .and_then(Value::as_str)
+        .is_some_and(|v| v == MCP_MODERN_PROTOCOL_VERSION)
+}
+
+fn server_info_meta() -> Value {
+    json!({
+        "name": "gemrelay",
+        "version": env!("CARGO_PKG_VERSION")
+    })
+}
+
+fn enrich_modern_result(result: &mut Value, rpc_method: &str) {
+    let Some(obj) = result.as_object_mut() else {
+        return;
+    };
+    obj.insert("resultType".into(), Value::String("complete".into()));
+    if rpc_method == "tools/list" {
+        obj.entry("ttlMs".to_owned()).or_insert_with(|| json!(0));
+        obj.entry("cacheScope".to_owned())
+            .or_insert_with(|| Value::String("private".into()));
+    }
+    let meta = obj
+        .entry("_meta".to_owned())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if let Some(meta_obj) = meta.as_object_mut() {
+        meta_obj.insert(
+            "io.modelcontextprotocol/serverInfo".into(),
+            server_info_meta(),
+        );
+    }
+}
 
 /// Returns `true` if the incoming request carries a broker-issued fallback `Mcp-Session-Id`.
 pub fn is_fallback_session(headers: &HeaderMap) -> bool {
@@ -110,6 +165,31 @@ pub fn try_handle_fallback(
     }
     let rpc_method = req.get("method").and_then(Value::as_str)?;
     let id = req.get("id").cloned();
+    let modern = is_modern_mcp_request(headers, &req);
+
+    if rpc_method == "server/discover" {
+        let instructions =
+            format!("{SERVER_INSTRUCTIONS} [full mode: shell_exec enabled]{DELEGATE_INSTRUCTIONS}");
+        let mut result = json!({
+            "supportedVersions": MCP_SUPPORTED_VERSIONS,
+            "capabilities": {
+                "tools": {}
+            },
+            "instructions": instructions
+        });
+        enrich_modern_result(&mut result, rpc_method);
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id.unwrap_or(Value::Null),
+            "result": result
+        });
+        return Some(json_response_with_encoding(
+            StatusCode::OK,
+            &payload,
+            incoming_session_id(headers),
+            crate::compression::accepts_gzip(headers),
+        ));
+    }
 
     if rpc_method == "initialize" {
         let requested_version = req
@@ -117,26 +197,29 @@ pub fn try_handle_fallback(
             .and_then(|p| p.get("protocolVersion"))
             .and_then(Value::as_str);
         let protocol_version = match requested_version {
+            Some("2026-07-28") => "2026-07-28",
+            Some("2025-06-18") => "2025-06-18",
             Some("2025-03-26") => "2025-03-26",
             _ => "2025-11-25",
         };
         let instructions =
             format!("{SERVER_INSTRUCTIONS} [full mode: shell_exec enabled]{DELEGATE_INSTRUCTIONS}");
         let session_id = generate_fallback_session_id();
+        let mut result = json!({
+            "protocolVersion": protocol_version,
+            "capabilities": {
+                "tools": {}
+            },
+            "serverInfo": server_info_meta(),
+            "instructions": instructions
+        });
+        if modern || protocol_version == MCP_MODERN_PROTOCOL_VERSION {
+            enrich_modern_result(&mut result, rpc_method);
+        }
         let payload = json!({
             "jsonrpc": "2.0",
             "id": id.unwrap_or(Value::Null),
-            "result": {
-                "protocolVersion": protocol_version,
-                "capabilities": {
-                    "tools": {}
-                },
-                "serverInfo": {
-                    "name": "gemrelay",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "instructions": instructions
-            }
+            "result": result
         });
         return Some(json_response_with_encoding(
             StatusCode::OK,
@@ -162,7 +245,7 @@ pub fn try_handle_fallback(
 
     let req_id = id.unwrap_or(Value::Null);
 
-    let payload = match rpc_method {
+    let mut payload = match rpc_method {
         "ping" => json!({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -219,6 +302,10 @@ pub fn try_handle_fallback(
             }
         }),
     };
+
+    if modern && let Some(result) = payload.get_mut("result") {
+        enrich_modern_result(result, rpc_method);
+    }
 
     Some(json_response_with_encoding(
         StatusCode::OK,
@@ -420,5 +507,54 @@ mod tests {
         decoder.read_to_string(&mut plain).unwrap();
         let parsed: Value = serde_json::from_str(&plain).unwrap();
         assert!(parsed["result"]["tools"].as_array().unwrap().len() >= 15);
+    }
+
+    #[tokio::test]
+    async fn offline_modern_2026_07_28_discover_and_tools_list_return_required_fields() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "mcp-protocol-version",
+            HeaderValue::from_static(MCP_MODERN_PROTOCOL_VERSION),
+        );
+        let discover_body = Bytes::from_static(
+            br#"{"jsonrpc":"2.0","id":10,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+        );
+        let disc_resp =
+            try_handle_fallback("POST", &headers, &discover_body, Some(&offline_err())).unwrap();
+        assert_eq!(disc_resp.status(), StatusCode::OK);
+        let disc_bytes = axum::body::to_bytes(disc_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let disc_json: Value = serde_json::from_slice(&disc_bytes).unwrap();
+        assert_eq!(disc_json["result"]["resultType"], "complete");
+        assert!(
+            disc_json["result"]["supportedVersions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "2026-07-28")
+        );
+        assert_eq!(
+            disc_json["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "gemrelay"
+        );
+
+        let list_body = Bytes::from_static(
+            br#"{"jsonrpc":"2.0","id":11,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+        );
+        let list_resp =
+            try_handle_fallback("POST", &headers, &list_body, Some(&offline_err())).unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_bytes = axum::body::to_bytes(list_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let list_json: Value = serde_json::from_slice(&list_bytes).unwrap();
+        assert_eq!(list_json["result"]["ttlMs"], 0);
+        assert_eq!(list_json["result"]["cacheScope"], "private");
+        assert_eq!(list_json["result"]["resultType"], "complete");
+        assert_eq!(
+            list_json["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "gemrelay"
+        );
     }
 }

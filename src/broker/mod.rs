@@ -7,6 +7,7 @@
 
 pub mod agent_tunnel;
 pub mod client;
+pub mod lan_discovery;
 pub mod mcp_fallback;
 pub mod protocol;
 pub mod server;
@@ -150,6 +151,8 @@ pub struct BrokerConfig {
     pub notify_webhook: Option<String>,
     /// Optional operator remote-desktop/noVNC URL included in human-intervention alerts.
     pub novnc_url: Option<String>,
+    /// Optional UDP port for encrypted LAN broker discovery (`None` auto-enables on non-loopback binds; `Some(0)` disables).
+    pub lan_discovery_port: Option<u16>,
 }
 
 impl BrokerConfig {
@@ -184,6 +187,7 @@ pub struct BrokerFileConfig {
     pub default_ttl_sec: Option<u64>,
     pub notify_webhook: Option<String>,
     pub novnc_url: Option<String>,
+    pub lan_discovery_port: Option<u16>,
     pub log_level: Option<String>,
     pub log_file: Option<PathBuf>,
     pub log_max_mb: Option<u64>,

@@ -12,6 +12,7 @@ use gemrelay::runtime_state::RuntimeState;
 use gemrelay::sandbox::{ReadRootSpec, strip_verbatim_prefix};
 use gemrelay::task_bus::{CancelTaskRequest, FinalizeTaskRequest, SubmitTaskRequest, TaskBusError};
 use gemrelay::tools::{AgentTools, McpServer, tool_definitions_with_options};
+use rmcp::ServerHandler;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
@@ -545,6 +546,179 @@ async fn sse_safe_headers(
     .await
 }
 
+async fn modern_mcp_compat(
+    State(server): State<McpServer>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    if request.method() != axum::http::Method::POST {
+        return next.run(request).await;
+    }
+    let header_is_modern = request
+        .headers()
+        .get("mcp-protocol-version")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == gemrelay::broker::mcp_fallback::MCP_MODERN_PROTOCOL_VERSION);
+    let header_is_discover = request
+        .headers()
+        .get("mcp-method")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "server/discover");
+
+    let (mut parts, body) = request.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_MCP_BODY_BYTES).await else {
+        return axum::response::Response::builder()
+            .status(StatusCode::PAYLOAD_TOO_LARGE)
+            .body(axum::body::Body::empty())
+            .expect("valid 413 response");
+    };
+
+    let body_mentions_modern = header_is_modern
+        || header_is_discover
+        || bytes
+            .windows(b"server/discover".len())
+            .any(|w| w == b"server/discover")
+        || bytes
+            .windows(b"2026-07-28".len())
+            .any(|w| w == b"2026-07-28");
+
+    if !body_mentions_modern {
+        let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+        return next.run(req).await;
+    }
+
+    let mut parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
+    let rpc_method = parsed
+        .as_ref()
+        .and_then(|v| v.get("method"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let meta_is_modern = parsed
+        .as_ref()
+        .and_then(|v| v.get("params"))
+        .and_then(|p| p.get("_meta"))
+        .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"))
+        .and_then(Value::as_str)
+        .is_some_and(|v| v == gemrelay::broker::mcp_fallback::MCP_MODERN_PROTOCOL_VERSION);
+    let is_modern = header_is_modern || meta_is_modern || rpc_method == "server/discover";
+
+    if !is_modern {
+        let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+        return next.run(req).await;
+    }
+
+    if rpc_method == "server/discover" {
+        let id = parsed
+            .as_ref()
+            .and_then(|v| v.get("id"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let instructions = server.get_info().instructions.unwrap_or_default();
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "supportedVersions": gemrelay::broker::mcp_fallback::MCP_SUPPORTED_VERSIONS,
+                "capabilities": { "tools": {} },
+                "instructions": instructions,
+                "resultType": "complete",
+                "_meta": {
+                    "io.modelcontextprotocol/serverInfo": {
+                        "name": "gemrelay",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            }
+        });
+        let raw = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+        return axum::response::Response::builder()
+            .status(StatusCode::OK)
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .header(axum::http::header::CACHE_CONTROL, "no-store")
+            .body(axum::body::Body::from(raw))
+            .expect("valid discover JSON response");
+    }
+
+    // Rewrite modern header and `_meta` protocol tags to `2025-11-25` so downstream rmcp
+    // validates header/body consistency cleanly, then enrich the JSON-RPC result with
+    // `2026-07-28` required fields.
+    if header_is_modern {
+        parts.headers.insert(
+            axum::http::HeaderName::from_static("mcp-protocol-version"),
+            axum::http::HeaderValue::from_static("2025-11-25"),
+        );
+    }
+    parts.headers.remove("mcp-method");
+    parts.headers.remove("mcp-name");
+    let forwarded_bytes = if let Some(val) = parsed.as_mut()
+        && let Some(meta) = val
+            .get_mut("params")
+            .and_then(|p| p.get_mut("_meta"))
+            .and_then(Value::as_object_mut)
+    {
+        meta.remove("io.modelcontextprotocol/protocolVersion");
+        meta.remove("io.modelcontextprotocol/clientCapabilities");
+        let rewritten = serde_json::to_vec(val).unwrap_or_else(|_| bytes.to_vec());
+        parts.headers.insert(
+            axum::http::header::CONTENT_LENGTH,
+            axum::http::HeaderValue::from(rewritten.len()),
+        );
+        axum::body::Bytes::from(rewritten)
+    } else {
+        bytes
+    };
+    let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(forwarded_bytes));
+    let response = next.run(req).await;
+    let is_json = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+    if !is_json || !response.status().is_success() {
+        return response;
+    }
+    let (mut resp_parts, resp_body) = response.into_parts();
+    let Ok(resp_bytes) = axum::body::to_bytes(resp_body, MAX_MCP_BODY_BYTES).await else {
+        return axum::response::Response::from_parts(resp_parts, axum::body::Body::empty());
+    };
+    let Ok(mut resp_json) = serde_json::from_slice::<Value>(&resp_bytes) else {
+        return axum::response::Response::from_parts(
+            resp_parts,
+            axum::body::Body::from(resp_bytes),
+        );
+    };
+    if let Some(result_obj) = resp_json.get_mut("result").and_then(Value::as_object_mut) {
+        result_obj.insert("resultType".into(), Value::String("complete".into()));
+        if rpc_method == "tools/list" {
+            result_obj
+                .entry("ttlMs".to_owned())
+                .or_insert_with(|| json!(0));
+            result_obj
+                .entry("cacheScope".to_owned())
+                .or_insert_with(|| Value::String("private".into()));
+        }
+        let meta = result_obj
+            .entry("_meta".to_owned())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(meta_obj) = meta.as_object_mut() {
+            meta_obj.insert(
+                "io.modelcontextprotocol/serverInfo".into(),
+                json!({
+                    "name": "gemrelay",
+                    "version": env!("CARGO_PKG_VERSION")
+                }),
+            );
+        }
+        let updated = serde_json::to_vec(&resp_json).unwrap_or_else(|_| resp_bytes.to_vec());
+        resp_parts
+            .headers
+            .remove(axum::http::header::CONTENT_LENGTH);
+        return axum::response::Response::from_parts(resp_parts, axum::body::Body::from(updated));
+    }
+    axum::response::Response::from_parts(resp_parts, axum::body::Body::from(resp_bytes))
+}
+
 pub(super) fn app_with_max_mcp_body(
     server: McpServer,
     manager: Arc<WorkspaceManager>,
@@ -577,6 +751,7 @@ pub(super) fn app_with_max_mcp_body(
         manager,
         pairing: pairing.clone(),
     };
+    let modern_server = server.clone();
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
         Arc::new(LocalSessionManager::default()),
@@ -584,6 +759,10 @@ pub(super) fn app_with_max_mcp_body(
     );
     let mcp = Router::new()
         .route_service("/mcp/{secret_key}", service)
+        .route_layer(middleware::from_fn_with_state(
+            modern_server,
+            modern_mcp_compat,
+        ))
         .route_layer(middleware::from_fn(sse_safe_headers))
         .route_layer(middleware::from_fn_with_state(
             McpAuthState {

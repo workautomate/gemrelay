@@ -26,12 +26,51 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::{SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::protocol::{BrokerErrorBody, ConnectedAgentSummary};
 
 /// Protocol version announced during reverse tunnel handshake.
 pub const TUNNEL_PROTOCOL_VERSION: u32 = 1;
+/// Maximum wait for a workstation to reconnect when transparently retrying an idempotent read-only MCP request.
+const READONLY_RETRY_WAIT_MS: u64 = 1500;
+/// Read-only MCP tool names safe to transparently retry once if the reverse tunnel drops before response headers arrive.
+const READONLY_MCP_TOOLS: &[&str] = &[
+    "workspace_snapshot",
+    "code_outline",
+    "code_search",
+    "batch_read",
+    "batch_query",
+    "git_diff",
+    "job_status",
+    "job_list",
+    "get_pending_task",
+    "read_image",
+];
+
+/// Returns `true` when an incoming MCP HTTP request is strictly read-only / idempotent
+/// and therefore safe to retry once across a transient WebSocket tunnel disconnect
+/// before any response headers have been sent back to the caller.
+pub fn is_idempotent_mcp_request(method: &str, body: &[u8]) -> bool {
+    if !method.eq_ignore_ascii_case("POST") || body.is_empty() {
+        return false;
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    if val.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0") {
+        return false;
+    }
+    match val.get("method").and_then(serde_json::Value::as_str) {
+        Some("ping" | "tools/list" | "resources/list" | "prompts/list" | "server/discover") => true,
+        Some("tools/call") => val
+            .get("params")
+            .and_then(|p| p.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|name| READONLY_MCP_TOOLS.contains(&name)),
+        _ => false,
+    }
+}
 /// Default maximum concurrent in-flight MCP HTTP requests per connected workstation.
 pub const DEFAULT_MAX_INFLIGHT: usize = 64;
 /// Bounded per-agent outbound WebSocket queue capacity.
@@ -232,6 +271,7 @@ pub struct AgentRegistry {
     agents: RwLock<HashMap<String, ConnectedAgent>>,
     routing: RwLock<RoutingState>,
     inflight: Mutex<HashMap<String, InflightRequest>>,
+    connect_notify: Notify,
 }
 
 struct AgentConnectionGuard {
@@ -528,6 +568,7 @@ impl AgentRegistry {
                 "agent '{client_id}' connected on WebSocket tunnel {connection_id} (max_inflight={max_inflight})"
             );
         }
+        self.connect_notify.notify_waiters();
 
         (connection_id, rx)
     }
@@ -700,6 +741,10 @@ impl AgentRegistry {
     }
 
     /// Forward an incoming Gemini Web HTTP MCP request over the WebSocket tunnel and stream the response back.
+    ///
+    /// For strictly read-only / idempotent MCP requests, if an active tunnel drops before
+    /// response headers are committed, briefly waits for the workstation to reconnect and
+    /// retries once transparently. Mutating / shell tools always fail fast.
     #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_http_request(
         self: &Arc<Self>,
@@ -710,12 +755,74 @@ impl AgentRegistry {
         req_headers: &HeaderMap,
         body: Bytes,
     ) -> Result<Response, (StatusCode, Json<BrokerErrorBody>)> {
+        let can_retry = is_idempotent_mcp_request(&method, &body);
+        match self
+            .dispatch_http_request_once(
+                explicit_client_id,
+                active_session_clients,
+                method.clone(),
+                query.clone(),
+                req_headers,
+                body.clone(),
+            )
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err((Some(dropped_client_id), first_err)) if can_retry => {
+                let notified = self.connect_notify.notified();
+                let already_back = {
+                    let agents = self.agents.read().unwrap_or_else(|e| e.into_inner());
+                    agents.contains_key(&dropped_client_id)
+                };
+                if !already_back {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(READONLY_RETRY_WAIT_MS),
+                        notified,
+                    )
+                    .await;
+                }
+                let is_back = {
+                    let agents = self.agents.read().unwrap_or_else(|e| e.into_inner());
+                    agents.contains_key(&dropped_client_id)
+                };
+                if !is_back {
+                    return Err(first_err);
+                }
+                crate::log_info!(
+                    target: "gemrelay::broker::tunnel",
+                    "retrying read-only MCP request after transient tunnel disconnect on '{dropped_client_id}'"
+                );
+                self.dispatch_http_request_once(
+                    explicit_client_id,
+                    active_session_clients,
+                    method,
+                    query,
+                    req_headers,
+                    body,
+                )
+                .await
+                .map_err(|(_, err)| err)
+            }
+            Err((_, err)) => Err(err),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_http_request_once(
+        self: &Arc<Self>,
+        explicit_client_id: Option<&str>,
+        active_session_clients: &[String],
+        method: String,
+        query: Option<String>,
+        req_headers: &HeaderMap,
+        body: Bytes,
+    ) -> Result<Response, (Option<String>, (StatusCode, Json<BrokerErrorBody>))> {
         let mcp_session_id = req_headers
             .get("mcp-session-id")
             .and_then(|v| v.to_str().ok());
         let target_client_id = self
             .resolve_target(explicit_client_id, mcp_session_id, active_session_clients)
-            .map_err(|(status, code, msg)| tunnel_err(status, code, msg))?;
+            .map_err(|(status, code, msg)| (None, tunnel_err(status, code, msg)))?;
 
         let req_id = generate_tunnel_id("req");
         let (header_tx, header_rx) = oneshot::channel();
@@ -724,20 +831,26 @@ impl AgentRegistry {
         let (agent_tx, connection_id, counter) = {
             let agents = self.agents.read().unwrap_or_else(|e| e.into_inner());
             let Some(agent) = agents.get(&target_client_id) else {
-                return Err(tunnel_err(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "agent_offline",
-                    format!("workstation '{target_client_id}' disconnected"),
+                return Err((
+                    None,
+                    tunnel_err(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "agent_offline",
+                        format!("workstation '{target_client_id}' disconnected"),
+                    ),
                 ));
             };
             let current_inflight = agent.inflight_count.load(Ordering::Relaxed);
             if current_inflight >= agent.max_inflight {
-                return Err(tunnel_err(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "agent_overloaded",
-                    format!(
-                        "workstation '{target_client_id}' reached max_inflight ({})",
-                        agent.max_inflight
+                return Err((
+                    None,
+                    tunnel_err(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "agent_overloaded",
+                        format!(
+                            "workstation '{target_client_id}' reached max_inflight ({})",
+                            agent.max_inflight
+                        ),
                     ),
                 ));
             }
@@ -777,10 +890,13 @@ impl AgentRegistry {
             headers: forwarded_headers,
         })
         .map_err(|err| {
-            tunnel_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "serialize_failed",
-                format!("failed to serialize ReqStart: {err}"),
+            (
+                None,
+                tunnel_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "serialize_failed",
+                    format!("failed to serialize ReqStart: {err}"),
+                ),
             )
         })?;
         if agent_tx
@@ -788,23 +904,32 @@ impl AgentRegistry {
             .await
             .is_err()
         {
-            return Err(tunnel_err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "agent_offline",
-                format!("workstation '{target_client_id}' tunnel closed before dispatch"),
+            return Err((
+                Some(target_client_id.clone()),
+                tunnel_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "agent_offline",
+                    format!("workstation '{target_client_id}' tunnel closed before dispatch"),
+                ),
             ));
         }
 
         if body.is_empty() {
             let frame =
                 encode_binary_chunk(ChunkKind::ReqBody, &req_id, true, &[]).map_err(|err| {
-                    tunnel_err(StatusCode::INTERNAL_SERVER_ERROR, "encode_failed", err)
+                    (
+                        None,
+                        tunnel_err(StatusCode::INTERNAL_SERVER_ERROR, "encode_failed", err),
+                    )
                 })?;
             if agent_tx.send(OutboundWsFrame::Binary(frame)).await.is_err() {
-                return Err(tunnel_err(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "agent_offline",
-                    format!("workstation '{target_client_id}' tunnel closed during body send"),
+                return Err((
+                    Some(target_client_id.clone()),
+                    tunnel_err(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "agent_offline",
+                        format!("workstation '{target_client_id}' tunnel closed during body send"),
+                    ),
                 ));
             }
         } else {
@@ -816,13 +941,21 @@ impl AgentRegistry {
                 let frame =
                     encode_binary_chunk(ChunkKind::ReqBody, &req_id, eof, &body[offset..end])
                         .map_err(|err| {
-                            tunnel_err(StatusCode::INTERNAL_SERVER_ERROR, "encode_failed", err)
+                            (
+                                None,
+                                tunnel_err(StatusCode::INTERNAL_SERVER_ERROR, "encode_failed", err),
+                            )
                         })?;
                 if agent_tx.send(OutboundWsFrame::Binary(frame)).await.is_err() {
-                    return Err(tunnel_err(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "agent_offline",
-                        format!("workstation '{target_client_id}' tunnel closed during body send"),
+                    return Err((
+                        Some(target_client_id.clone()),
+                        tunnel_err(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "agent_offline",
+                            format!(
+                                "workstation '{target_client_id}' tunnel closed during body send"
+                            ),
+                        ),
                     ));
                 }
                 offset = end;
@@ -838,24 +971,37 @@ impl AgentRegistry {
             Ok(Ok(Ok(head))) => head,
             Ok(Ok(Err((status, message)))) => {
                 guard.completed = true;
-                return Err(tunnel_err(status, "upstream_mcp_error", message));
+                let retry_client = (status == StatusCode::SERVICE_UNAVAILABLE
+                    && (message.contains("tunnel disconnected")
+                        || message.contains("reconnected with a new WebSocket tunnel")))
+                .then(|| target_client_id.clone());
+                return Err((
+                    retry_client,
+                    tunnel_err(status, "upstream_mcp_error", message),
+                ));
             }
             Ok(Err(_)) => {
                 guard.completed = true;
-                return Err(tunnel_err(
-                    StatusCode::BAD_GATEWAY,
-                    "agent_disconnected",
-                    format!(
-                        "workstation '{target_client_id}' (tunnel {connection_id}) closed before replying"
+                return Err((
+                    Some(target_client_id.clone()),
+                    tunnel_err(
+                        StatusCode::BAD_GATEWAY,
+                        "agent_disconnected",
+                        format!(
+                            "workstation '{target_client_id}' (tunnel {connection_id}) closed before replying"
+                        ),
                     ),
                 ));
             }
             Err(_) => {
-                return Err(tunnel_err(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "agent_timeout",
-                    format!(
-                        "workstation '{target_client_id}' did not reply within {TUNNEL_RESPONSE_HEAD_TIMEOUT_SEC}s"
+                return Err((
+                    None,
+                    tunnel_err(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "agent_timeout",
+                        format!(
+                            "workstation '{target_client_id}' did not reply within {TUNNEL_RESPONSE_HEAD_TIMEOUT_SEC}s"
+                        ),
                     ),
                 ));
             }
@@ -876,10 +1022,13 @@ impl AgentRegistry {
 
         let stream = TunneledResponseBodyStream { rx: body_rx, guard };
         builder.body(Body::from_stream(stream)).map_err(|err| {
-            tunnel_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "response_build_failed",
-                format!("failed to construct tunneled MCP response: {err}"),
+            (
+                None,
+                tunnel_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "response_build_failed",
+                    format!("failed to construct tunneled MCP response: {err}"),
+                ),
             )
         })
     }
@@ -1206,5 +1355,105 @@ mod tests {
         assert!(!is_hop_by_hop_header("Mcp-Session-Id"));
         assert!(!is_hop_by_hop_header("Accept"));
         assert!(!is_hop_by_hop_header("Origin"));
+    }
+
+    #[test]
+    fn idempotent_mcp_request_classifier_allows_only_readonly_ops() {
+        assert!(is_idempotent_mcp_request(
+            "POST",
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#
+        ));
+        assert!(is_idempotent_mcp_request(
+            "POST",
+            br#"{"jsonrpc":"2.0","id":2,"method":"server/discover","params":{}}"#
+        ));
+        assert!(is_idempotent_mcp_request(
+            "POST",
+            br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"batch_read","arguments":{}}}"#
+        ));
+        assert!(!is_idempotent_mcp_request(
+            "POST",
+            br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"safe_patch","arguments":{}}}"#
+        ));
+        assert!(!is_idempotent_mcp_request(
+            "POST",
+            br#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"shell_exec","arguments":{}}}"#
+        ));
+        assert!(!is_idempotent_mcp_request(
+            "POST",
+            br#"{"jsonrpc":"2.0","id":6,"method":"initialize","params":{}}"#
+        ));
+        assert!(!is_idempotent_mcp_request(
+            "GET",
+            br#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#
+        ));
+    }
+
+    #[tokio::test]
+    async fn readonly_mcp_request_retries_once_on_transient_disconnect_while_writes_fail_fast() {
+        let reg = Arc::new(AgentRegistry::new());
+        let (c1, mut rx1) = reg.register_agent_internal("pc-flaky".into(), None, None, None, 16);
+
+        let reg_bg = reg.clone();
+        let reconnect_task = tokio::spawn(async move {
+            let _ = rx1.recv().await;
+            let _ = rx1.recv().await;
+            reg_bg.unregister_agent("pc-flaky", &c1);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let (c2, mut rx2) =
+                reg_bg.register_agent_internal("pc-flaky".into(), None, None, None, 16);
+            if let Some(OutboundWsFrame::Text(txt)) = rx2.recv().await
+                && let Ok(TunnelControlFrame::ReqStart { req_id, .. }) =
+                    serde_json::from_str::<TunnelControlFrame>(&txt)
+            {
+                let _ = rx2.recv().await;
+                reg_bg.handle_resp_start(
+                    &c2,
+                    &req_id,
+                    200,
+                    vec![TunnelHeader {
+                        name: "content-type".into(),
+                        value: "application/json".into(),
+                    }],
+                );
+                reg_bg
+                    .handle_resp_chunk(&c2, &req_id, Bytes::from_static(br#"{"ok":true}"#), true)
+                    .await;
+            }
+            c2
+        });
+
+        let headers = HeaderMap::new();
+        let ro_body = Bytes::from_static(
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"workspace_snapshot","arguments":{}}}"#,
+        );
+        let resp = reg
+            .dispatch_http_request(None, &[], "POST".into(), None, &headers, ro_body)
+            .await
+            .expect("read-only call should recover on reconnect");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), br#"{"ok":true}"#);
+        let c2 = reconnect_task.await.unwrap();
+
+        let (c3, mut rx3) = reg.register_agent_internal("pc-flaky".into(), None, None, None, 16);
+        let reg_drop = reg.clone();
+        let drop_task = tokio::spawn(async move {
+            let _ = rx3.recv().await;
+            let _ = rx3.recv().await;
+            reg_drop.unregister_agent("pc-flaky", &c3);
+        });
+        let write_body = Bytes::from_static(
+            br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"safe_patch","arguments":{}}}"#,
+        );
+        let err = reg
+            .dispatch_http_request(None, &[], "POST".into(), None, &headers, write_body)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
+        drop_task.await.unwrap();
+        reg.unregister_agent("pc-flaky", &c2);
     }
 }

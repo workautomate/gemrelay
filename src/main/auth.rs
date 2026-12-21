@@ -127,7 +127,10 @@ async fn authenticate_mcp_with_limit(
         return Err(StatusCode::NOT_FOUND);
     }
     if let Some(version) = request.headers().get("mcp-protocol-version")
-        && !matches!(version.to_str(), Ok("2025-11-25" | "2025-03-26"))
+        && !matches!(
+            version.to_str(),
+            Ok("2026-07-28" | "2025-11-25" | "2025-06-18" | "2025-03-26")
+        )
     {
         return Err(StatusCode::BAD_REQUEST);
     }

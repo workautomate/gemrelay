@@ -649,6 +649,27 @@ pub async fn resolve_reachable_broker_url(
                 Some(primary_url)
             }
             Err(err) => {
+                if super::lan_discovery::is_lan_broker_url(&primary_url)
+                    && std::env::var("GEMRELAY_LAN_DISCOVERY").as_deref() != Ok("0")
+                {
+                    let udp_port = std::env::var("GEMRELAY_BROKER_LAN_DISCOVERY_PORT")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u16>().ok())
+                        .unwrap_or(super::lan_discovery::DEFAULT_LAN_DISCOVERY_PORT);
+                    let disc_timeout = probe_timeout.min(Duration::from_millis(450));
+                    if let Some(discovered) =
+                        super::lan_discovery::discover_lan_broker(tok, udp_port, disc_timeout).await
+                        && discovered != primary_url
+                        && let Ok(disc_client) = BrokerClient::new(&discovered, tok)
+                        && disc_client.health(probe_timeout).await.is_ok()
+                    {
+                        crate::log_info!(
+                            target: "gemrelay::broker::client",
+                            "primary LAN broker {primary_url} unreachable ({err}); auto-discovered live LAN broker at {discovered}"
+                        );
+                        return Some(discovered);
+                    }
+                }
                 crate::log_warn!(
                     target: "gemrelay::broker::client",
                     "primary broker {primary_url} unreachable ({err}); falling back to {fallback_url}"

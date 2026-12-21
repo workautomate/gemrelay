@@ -495,10 +495,38 @@ pub async fn run_broker_server(
         spawn_warm_pool_maintainer(state.clone(), shutdown.clone());
     }
 
-    let app = build_broker_router(state);
+    let app = build_broker_router(state.clone());
 
     let listener = tokio::net::TcpListener::bind(config.bind).await?;
     let addr = listener.local_addr()?;
+    let lan_udp_port = match config.lan_discovery_port {
+        Some(0) => None,
+        Some(port) => Some(port),
+        None if !addr.ip().is_loopback() => Some(super::lan_discovery::DEFAULT_LAN_DISCOVERY_PORT),
+        None => None,
+    };
+    if let Some(udp_port) = lan_udp_port {
+        let udp_bind = SocketAddr::new(addr.ip(), udp_port);
+        match super::lan_discovery::spawn_lan_discovery_responder(
+            udp_bind,
+            addr.port(),
+            state.token.to_vec(),
+            config.allow_cidrs.clone(),
+            shutdown.clone(),
+        )
+        .await
+        {
+            Ok(bound) => crate::log_info!(
+                target: "gemrelay::broker",
+                "encrypted LAN discovery responder listening on udp://{bound} -> http_port={}",
+                addr.port()
+            ),
+            Err(err) => crate::log_warn!(
+                target: "gemrelay::broker",
+                "failed to bind LAN discovery responder on udp://{udp_bind}: {err}"
+            ),
+        }
+    }
     if !addr.ip().is_loopback() {
         if config.allow_cidrs.is_empty() {
             crate::log_warn!(
@@ -2152,6 +2180,7 @@ mod tests {
             default_ttl_sec: 60,
             notify_webhook: None,
             novnc_url: None,
+            lan_discovery_port: None,
         };
         let cdp_ports = config.effective_cdp_ports();
         let state = Arc::new(BrokerState {
@@ -2688,6 +2717,7 @@ mod tests {
             default_ttl_sec: 60,
             notify_webhook: None,
             novnc_url: None,
+            lan_discovery_port: None,
         };
         let cdp_ports = config.effective_cdp_ports();
         assert_eq!(cdp_ports, vec![9222, 9223, 9224]);

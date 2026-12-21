@@ -619,9 +619,7 @@ fn comparable_path(path: &Path) -> String {
     }
 }
 
-const SENSITIVE_DIR_SEGMENTS: [&str; 6] = [
-    ".ssh", ".aws", ".kube", ".gnupg", ".azure", ".gcloud",
-];
+const SENSITIVE_DIR_SEGMENTS: [&str; 6] = [".ssh", ".aws", ".kube", ".gnupg", ".azure", ".gcloud"];
 
 /// Returns `true` when any path component matches a well-known credential directory
 /// (`.ssh`, `.aws`, `.kube`, `.gnupg`, `.azure`, `.gcloud`).

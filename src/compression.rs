@@ -131,7 +131,10 @@ mod tests {
         h.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip;q=0, br"));
         assert!(!accepts_gzip(&h));
 
-        h.insert(ACCEPT_ENCODING, HeaderValue::from_static("br, gzip, deflate"));
+        h.insert(
+            ACCEPT_ENCODING,
+            HeaderValue::from_static("br, gzip, deflate"),
+        );
         assert!(accepts_gzip(&h));
 
         h.insert(ACCEPT_ENCODING, HeaderValue::from_static("GZIP; q=0.8"));

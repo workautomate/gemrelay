@@ -126,6 +126,8 @@ pub struct BrokerConfig {
     pub bind: SocketAddr,
     /// Optional IP/CIDR allowlist restricting non-loopback direct TCP peers (loopback is always allowed).
     pub allow_cidrs: Vec<IpCidr>,
+    /// Optional IP/CIDR allowlist of trusted reverse proxies whose `CF-Connecting-IP` / `X-Forwarded-For` headers are honored (loopback is always trusted).
+    pub trusted_proxies: Vec<IpCidr>,
     /// Primary loopback Chrome CDP port on the Chrome host.
     pub cdp_port: u16,
     /// Optional multi-Chrome CDP port pool (defaults to `[cdp_port]` when empty).
@@ -170,6 +172,7 @@ impl BrokerConfig {
 pub struct BrokerFileConfig {
     pub bind: Option<String>,
     pub allow_cidrs: Option<Vec<String>>,
+    pub trusted_proxies: Option<Vec<String>>,
     pub cdp_port: Option<u16>,
     pub cdp_ports: Option<Vec<u16>>,
     pub warm_pool_size: Option<usize>,

@@ -26,10 +26,11 @@ use super::{AppResult, UserConfig, expand_tilde, load_user_config, user_home_dir
 const SETUP_HTML: &str = include_str!("setup_ui.html");
 const CSRF_HEADER: &str = "x-gemrelay-setup-token";
 const MAX_SETUP_BODY_BYTES: usize = 2 * 1024 * 1024;
-const FORWARDING_HEADERS: [&str; 7] = [
+const FORWARDING_HEADERS: [&str; 8] = [
     "cf-connecting-ip",
     "x-forwarded-for",
     "x-forwarded-host",
+    "x-forwarded-proto",
     "x-real-ip",
     "true-client-ip",
     "via",
@@ -145,6 +146,13 @@ fn generate_random_token() -> String {
 
 fn validate_local_headers(headers: &HeaderMap, port: u16) -> bool {
     if FORWARDING_HEADERS.iter().any(|h| headers.contains_key(*h)) {
+        return false;
+    }
+    if headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+    {
         return false;
     }
     if let Some(host_val) = headers.get(HOST).and_then(|v| v.to_str().ok()) {
@@ -1440,5 +1448,17 @@ SERVICE_NAME: Cloudflared
         let mut forwarded = headers.clone();
         forwarded.insert("cf-connecting-ip", "1.2.3.4".parse().unwrap());
         assert!(!validate_local_headers(&forwarded, 3008));
+
+        let mut forwarded_proto = headers.clone();
+        forwarded_proto.insert("x-forwarded-proto", "https".parse().unwrap());
+        assert!(!validate_local_headers(&forwarded_proto, 3008));
+
+        let mut cross_site = headers.clone();
+        cross_site.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        assert!(!validate_local_headers(&cross_site, 3008));
+
+        let mut same_origin = headers.clone();
+        same_origin.insert("sec-fetch-site", "same-origin".parse().unwrap());
+        assert!(validate_local_headers(&same_origin, 3008));
     }
 }

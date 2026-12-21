@@ -809,6 +809,49 @@ mod mcp_tests {
     }
 
     #[test]
+    fn tool_definitions_have_deterministic_order_and_stable_budget() {
+        let full = crate::tools::ToolOptions {
+            allow_shell_exec: true,
+            enable_delegate: true,
+            allow_read_image: true,
+        };
+        let first = crate::tools::tool_definitions_with_options(full);
+        let second = crate::tools::tool_definitions_with_options(full);
+        let first_json = serde_json::to_string(&first).unwrap();
+        let second_json = serde_json::to_string(&second).unwrap();
+        assert_eq!(first_json, second_json);
+        assert!(!first_json.contains("\"$schema\""));
+        assert!(
+            first_json.len() < 20_000,
+            "full tool manifest unexpectedly large: {} bytes",
+            first_json.len()
+        );
+        let names: Vec<&str> = first.iter().map(|t| t.name.as_ref()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "workspace_snapshot",
+                "code_outline",
+                "code_search",
+                "batch_read",
+                "batch_query",
+                "git_diff",
+                "safe_patch",
+                "scoped_exec",
+                "shell_exec",
+                "rollback_last",
+                "job_submit",
+                "job_status",
+                "job_list",
+                "job_cancel",
+                "get_pending_task",
+                "report_task_done",
+                "read_image",
+            ]
+        );
+    }
+
+    #[test]
     fn tool_output_json_compacts_pretty_payload_and_preserves_error_flag() {
         let ok = crate::tools::ToolOutput::json(
             "{\n  \"status\": \"ok\",\n  \"count\": 2\n}".to_owned(),

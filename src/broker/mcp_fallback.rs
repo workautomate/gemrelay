@@ -138,7 +138,12 @@ pub fn try_handle_fallback(
                 "instructions": instructions
             }
         });
-        return Some(json_response(StatusCode::OK, &payload, Some(&session_id)));
+        return Some(json_response_with_encoding(
+            StatusCode::OK,
+            &payload,
+            Some(&session_id),
+            crate::compression::accepts_gzip(headers),
+        ));
     }
 
     let session_id = incoming_session_id(headers);
@@ -215,7 +220,12 @@ pub fn try_handle_fallback(
         }),
     };
 
-    Some(json_response(StatusCode::OK, &payload, session_id))
+    Some(json_response_with_encoding(
+        StatusCode::OK,
+        &payload,
+        session_id,
+        crate::compression::accepts_gzip(headers),
+    ))
 }
 
 fn format_offline_tool_call_message(reason: Option<&BrokerErrorBody>) -> String {
@@ -253,18 +263,37 @@ fn generate_fallback_session_id() -> String {
 }
 
 fn json_response(status: StatusCode, payload: &Value, session_id: Option<&str>) -> Response {
-    let bytes = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+    json_response_with_encoding(status, payload, session_id, false)
+}
+
+fn json_response_with_encoding(
+    status: StatusCode,
+    payload: &Value,
+    session_id: Option<&str>,
+    accept_gzip: bool,
+) -> Response {
+    let raw = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
     let mut builder = Response::builder()
         .status(status)
         .header("content-type", "application/json")
-        .header("cache-control", "no-store");
+        .header("cache-control", "no-store")
+        .header("vary", "Accept-Encoding");
     if let Some(sid) = session_id
         && let Ok(val) = HeaderValue::from_str(sid)
     {
         builder = builder.header("mcp-session-id", val);
     }
+    if accept_gzip && let Some(compressed) = crate::compression::gzip_bytes_if_smaller(&raw) {
+        builder = builder
+            .header("content-encoding", "gzip")
+            .header("content-length", compressed.len());
+        return builder
+            .body(Body::from(compressed))
+            .expect("valid gzipped JSON response");
+    }
     builder
-        .body(Body::from(bytes))
+        .header("content-length", raw.len())
+        .body(Body::from(raw))
         .expect("valid JSON response")
 }
 
@@ -364,5 +393,32 @@ mod tests {
 
         let non_rpc = Bytes::from_static(b"{}");
         assert!(try_handle_fallback("POST", &headers, &non_rpc, Some(&offline_err())).is_none());
+    }
+
+    #[tokio::test]
+    async fn offline_tools_list_gzips_when_client_accepts_gzip() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let mut headers = HeaderMap::new();
+        headers.insert("accept-encoding", HeaderValue::from_static("gzip, br"));
+        let list_body =
+            Bytes::from_static(br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#);
+        let resp = try_handle_fallback("POST", &headers, &list_body, Some(&offline_err())).unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let gz_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let mut decoder = GzDecoder::new(&gz_bytes[..]);
+        let mut plain = String::new();
+        decoder.read_to_string(&mut plain).unwrap();
+        let parsed: Value = serde_json::from_str(&plain).unwrap();
+        assert!(parsed["result"]["tools"].as_array().unwrap().len() >= 15);
     }
 }

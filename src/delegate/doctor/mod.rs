@@ -12,7 +12,7 @@ use crate::local_http::get_json;
 
 use super::session::HealthResponse;
 use super::{CdpProbeResult, probe_cdp_status};
-use checks::{TunnelProbe, build_doctor_report};
+use checks::{NetworkProxyEnv, TunnelProbe, build_doctor_report_with_proxy};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DoctorFormat {
@@ -226,6 +226,51 @@ async fn probe_local_tunnel(gateway_ok: bool) -> Option<TunnelProbe> {
     read_runtime_tunnel(exe.parent()?).await
 }
 
+fn read_env_nonempty(keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| env::var(key).ok())
+        .map(|val| val.trim().to_owned())
+        .filter(|val| !val.is_empty())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_known_proxy_tun_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    ["mihomo", "clash", "meta", "sing-box", "singbox", "wintun"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+fn detect_proxy_tun_interfaces() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+            return Vec::new();
+        };
+        let mut found: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| is_known_proxy_tun_name(name))
+            .collect();
+        found.sort();
+        found
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+fn probe_network_proxy_env() -> NetworkProxyEnv {
+    NetworkProxyEnv {
+        http_proxy: read_env_nonempty(&["HTTP_PROXY", "http_proxy"]),
+        https_proxy: read_env_nonempty(&["HTTPS_PROXY", "https_proxy"]),
+        all_proxy: read_env_nonempty(&["ALL_PROXY", "all_proxy"]),
+        no_proxy: read_env_nonempty(&["NO_PROXY", "no_proxy"]),
+        tun_interfaces: detect_proxy_tun_interfaces(),
+    }
+}
+
 pub async fn run_doctor(opts: DoctorOptions) -> i32 {
     let health_res = get_json::<HealthResponse>(opts.port, "/health", Duration::from_secs(2))
         .await
@@ -265,7 +310,15 @@ pub async fn run_doctor(opts: DoctorOptions) -> i32 {
             )
         }
     );
-    let report = build_doctor_report(&opts, health_res, tunnel_res, cdp_res, broker_res);
+    let proxy_env = probe_network_proxy_env();
+    let report = build_doctor_report_with_proxy(
+        &opts,
+        health_res,
+        tunnel_res,
+        cdp_res,
+        broker_res,
+        Some(proxy_env),
+    );
 
     match opts.format {
         DoctorFormat::Json => {
@@ -389,5 +442,15 @@ mod tests {
             std::fs::write(&state, metadata.to_string()).unwrap();
             assert!(read_runtime_tunnel(dir.path()).await.is_none());
         }
+    }
+
+    #[test]
+    fn proxy_tun_name_matcher_recognizes_common_proxy_adapters() {
+        assert!(is_known_proxy_tun_name("mihomo"));
+        assert!(is_known_proxy_tun_name("Clash-TUN"));
+        assert!(is_known_proxy_tun_name("sing-box"));
+        assert!(is_known_proxy_tun_name("wintun0"));
+        assert!(!is_known_proxy_tun_name("eth0"));
+        assert!(!is_known_proxy_tun_name("docker0"));
     }
 }

@@ -4,6 +4,7 @@ pub mod cdp;
 pub mod chrome_profile;
 pub mod clock;
 pub mod compact;
+pub mod compression;
 pub mod delegate;
 pub mod exec;
 pub mod gemini_dom;

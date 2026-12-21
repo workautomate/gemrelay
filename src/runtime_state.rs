@@ -679,6 +679,54 @@ impl WorkspaceLock {
     }
 }
 
+/// Kernel-owned exclusive lock preventing two local `--connect-broker` gateways
+/// from registering the same `client_id` and repeatedly evicting each other.
+pub struct ClientIdLock {
+    _file: fs::File,
+}
+
+impl Drop for ClientIdLock {
+    fn drop(&mut self) {
+        if let Err(error) = self._file.unlock() {
+            eprintln!("client_id lock release failed: {error}");
+        }
+    }
+}
+
+impl ClientIdLock {
+    pub fn acquire(client_id: &str) -> io::Result<Self> {
+        use sha2::{Digest, Sha256};
+        let normalized = client_id.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "client_id cannot be empty",
+            ));
+        }
+        let digest = Sha256::digest(normalized.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let directory = std::env::temp_dir().join("gemrelay-client-locks");
+        make_directory(&directory)?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join(format!("{digest}.lock")))?;
+        file.try_lock().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "client_id '{client_id}' is already connected by another local gemrelay gateway; stop the other instance or choose a different --client-id ({e})"
+                ),
+            )
+        })?;
+        Ok(Self { _file: file })
+    }
+}
+
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
@@ -689,6 +737,18 @@ mod recovery_tests {
         assert!(WorkspaceLock::acquire(temp.path()).is_err());
         drop(first);
         assert!(WorkspaceLock::acquire(temp.path()).is_ok());
+    }
+
+    #[test]
+    fn client_id_lock_prevents_duplicate_local_connection_and_releases() {
+        let unique = format!("test-client-{}", std::process::id());
+        let first = ClientIdLock::acquire(&unique).unwrap();
+        let dup = ClientIdLock::acquire(&unique.to_ascii_uppercase());
+        assert!(dup.is_err());
+        let other = ClientIdLock::acquire(&format!("{unique}-other")).unwrap();
+        drop(first);
+        assert!(ClientIdLock::acquire(&unique).is_ok());
+        drop(other);
     }
     #[cfg(unix)]
     #[test]

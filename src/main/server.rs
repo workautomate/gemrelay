@@ -515,6 +515,7 @@ async fn sse_safe_headers(
     request: axum::extract::Request,
     next: middleware::Next,
 ) -> axum::response::Response {
+    let client_accepts_gzip = gemrelay::compression::accepts_gzip(request.headers());
     let mut response = next.run(request).await;
     let is_sse = response
         .headers()
@@ -530,13 +531,18 @@ async fn sse_safe_headers(
             axum::http::HeaderName::from_static("x-accel-buffering"),
             axum::http::HeaderValue::from_static("no"),
         );
-    } else {
-        response.headers_mut().insert(
-            axum::http::header::VARY,
-            axum::http::HeaderValue::from_static("Accept-Encoding"),
-        );
+        return response;
     }
-    response
+    response.headers_mut().insert(
+        axum::http::header::VARY,
+        axum::http::HeaderValue::from_static("Accept-Encoding"),
+    );
+    gemrelay::compression::maybe_gzip_json_response(
+        client_accepts_gzip,
+        response,
+        MAX_MCP_BODY_BYTES,
+    )
+    .await
 }
 
 pub(super) fn app_with_max_mcp_body(

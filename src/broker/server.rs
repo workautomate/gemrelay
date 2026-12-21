@@ -656,7 +656,7 @@ async fn dispatch_hub_mcp(
     hub_key: String,
     request: Request,
 ) -> Result<Response, (StatusCode, Json<BrokerErrorBody>)> {
-    let client_ip = extract_client_ip(&request);
+    let client_ip = extract_client_ip(&request, &state.config.trusted_proxies);
     if let Some(retry_after_sec) = state.check_auth_ban(&client_ip) {
         crate::log_warn!(
             target: "gemrelay::broker::auth",
@@ -743,28 +743,45 @@ async fn dispatch_hub_mcp(
     }
 }
 
-fn extract_client_ip(request: &Request) -> String {
-    if let Some(cf_ip) = request
-        .headers()
-        .get("cf-connecting-ip")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return cf_ip.to_owned();
+fn peer_is_trusted_proxy(trusted_proxies: &[IpCidr], peer_ip: IpAddr) -> bool {
+    let normalized = match peer_ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    };
+    if normalized.is_loopback() {
+        return true;
     }
-    if let Some(xff) = request
-        .headers()
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return xff.to_owned();
+    trusted_proxies.iter().any(|cidr| cidr.contains(normalized))
+}
+
+fn extract_client_ip(request: &Request, trusted_proxies: &[IpCidr]) -> String {
+    let peer_ip = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr.ip());
+    if peer_ip.is_some_and(|ip| peer_is_trusted_proxy(trusted_proxies, ip)) {
+        if let Some(cf_ip) = request
+            .headers()
+            .get("cf-connecting-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return cf_ip.to_owned();
+        }
+        if let Some(xff) = request
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return xff.to_owned();
+        }
     }
-    if let Some(ConnectInfo(addr)) = request.extensions().get::<ConnectInfo<SocketAddr>>() {
-        return addr.ip().to_string();
+    if let Some(ip) = peer_ip {
+        return ip.to_string();
     }
     "unknown".to_owned()
 }
@@ -807,7 +824,7 @@ async fn require_bearer(
             None,
         ));
     }
-    let client_ip = extract_client_ip(&request);
+    let client_ip = extract_client_ip(&request, &state.config.trusted_proxies);
     if let Some(retry_after_sec) = state.check_auth_ban(&client_ip) {
         crate::log_warn!(
             target: "gemrelay::broker::auth",
@@ -2123,6 +2140,7 @@ mod tests {
         let config = BrokerConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
             allow_cidrs: Vec::new(),
+            trusted_proxies: Vec::new(),
             cdp_port: 1, // unreachable loopback port for unit tests
             cdp_ports: Vec::new(),
             warm_pool_size: 0,
@@ -2420,6 +2438,55 @@ mod tests {
         assert!(crate::broker::IpCidr::parse("not-an-ip/24").is_err());
     }
 
+    #[test]
+    fn extract_client_ip_only_trusts_forwarded_headers_from_trusted_proxies() {
+        let build_req = |peer: SocketAddr, cf_ip: Option<&str>, xff: Option<&str>| {
+            let mut builder = Request::builder().uri("/broker/v1/health");
+            if let Some(v) = cf_ip {
+                builder = builder.header("cf-connecting-ip", v);
+            }
+            if let Some(v) = xff {
+                builder = builder.header("x-forwarded-for", v);
+            }
+            let mut req = builder.body(axum::body::Body::empty()).unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            req
+        };
+
+        let loopback: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let lan_client: SocketAddr = "192.168.1.50:50001".parse().unwrap();
+        let proxy_peer: SocketAddr = "10.0.0.10:50002".parse().unwrap();
+        let trusted = crate::broker::parse_allow_cidrs(&["10.0.0.10/32".into()]).unwrap();
+
+        // Loopback reverse proxy (e.g. local cloudflared/Caddy) is trusted.
+        assert_eq!(
+            extract_client_ip(&build_req(loopback, Some("203.0.113.9"), None), &[]),
+            "203.0.113.9"
+        );
+        assert_eq!(
+            extract_client_ip(
+                &build_req(loopback, None, Some("198.51.100.7, 127.0.0.1")),
+                &[]
+            ),
+            "198.51.100.7"
+        );
+
+        // Direct untrusted LAN client cannot spoof CF-Connecting-IP or X-Forwarded-For.
+        assert_eq!(
+            extract_client_ip(
+                &build_req(lan_client, Some("203.0.113.99"), Some("198.51.100.88")),
+                &trusted
+            ),
+            "192.168.1.50"
+        );
+
+        // Explicit trusted proxy CIDR is honored.
+        assert_eq!(
+            extract_client_ip(&build_req(proxy_peer, Some("203.0.113.42"), None), &trusted),
+            "203.0.113.42"
+        );
+    }
+
     #[tokio::test]
     async fn resolve_reachable_broker_url_falls_back_when_primary_unreachable() {
         let dir = tempfile::tempdir().unwrap();
@@ -2609,6 +2676,7 @@ mod tests {
         let config = BrokerConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
             allow_cidrs: Vec::new(),
+            trusted_proxies: Vec::new(),
             cdp_port: 9222,
             cdp_ports: vec![9222, 9223, 9224, 9223],
             warm_pool_size: 0,

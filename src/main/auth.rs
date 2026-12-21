@@ -168,6 +168,7 @@ pub(super) fn local_headers(headers: &HeaderMap) -> bool {
         "cf-connecting-ip",
         "x-forwarded-for",
         "x-forwarded-host",
+        "x-forwarded-proto",
         "x-real-ip",
         "true-client-ip",
         "via",
@@ -176,6 +177,13 @@ pub(super) fn local_headers(headers: &HeaderMap) -> bool {
     ]
     .iter()
     .any(|name| headers.contains_key(*name))
+    {
+        return false;
+    }
+    if headers
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("cross-site"))
     {
         return false;
     }

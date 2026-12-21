@@ -447,7 +447,7 @@ async fn run(cli: Cli) -> AppResult<()> {
     let router = app(server, manager, key, address.port(), shutdown.clone());
     let user_cfg = load_user_config();
     let connect_broker = cli.connect_broker || user_cfg.connect_broker.unwrap_or(false);
-    let reverse_tunnel_summary = if connect_broker {
+    let (reverse_tunnel_summary, _client_id_lock) = if connect_broker {
         let broker_token =
             resolve_broker_token(cli.broker_token, cli.broker_token_file, &user_cfg).ok_or_else(
                 || {
@@ -482,6 +482,7 @@ async fn run(cli: Cli) -> AppResult<()> {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "workstation".to_owned());
+        let client_id_lock = gemrelay::runtime_state::ClientIdLock::acquire(&client_id)?;
         let mention = cli
             .mention
             .or_else(|| std::env::var("GEMRELAY_MENTION").ok())
@@ -504,9 +505,9 @@ async fn run(cli: Cli) -> AppResult<()> {
             tunnel_cfg,
             shutdown.clone(),
         ));
-        Some((client_id, broker_url))
+        (Some((client_id, broker_url)), Some(client_id_lock))
     } else {
-        None
+        (None, None)
     };
     if unrestricted_fs {
         eprintln!(
@@ -864,6 +865,22 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
+            let raw_trusted_proxies = if !args.trusted_proxies.is_empty() {
+                args.trusted_proxies
+            } else if let Ok(env_val) = std::env::var("GEMRELAY_BROKER_TRUSTED_PROXIES")
+                && !env_val.trim().is_empty()
+            {
+                vec![env_val]
+            } else {
+                file_cfg.trusted_proxies.unwrap_or_default()
+            };
+            let trusted_proxies = match gemrelay::broker::parse_allow_cidrs(&raw_trusted_proxies) {
+                Ok(cidrs) => cidrs,
+                Err(error) => {
+                    eprintln!("gemrelay broker: invalid --trusted-proxies: {error}");
+                    std::process::exit(1);
+                }
+            };
             let token_file = expand_tilde(
                 &args
                     .token_file
@@ -919,6 +936,7 @@ async fn main() {
             let config = gemrelay::broker::BrokerConfig {
                 bind,
                 allow_cidrs,
+                trusted_proxies,
                 cdp_port,
                 cdp_ports,
                 warm_pool_size,

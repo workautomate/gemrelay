@@ -272,6 +272,9 @@ pub(super) struct BrokerArgs {
     /// Allowed client IP/CIDR blocks for non-loopback direct connections (e.g. 192.168.0.0/16,10.0.0.0/8; or GEMRELAY_BROKER_ALLOW_CIDRS env). Loopback is always allowed.
     #[arg(long = "allow-cidrs", value_delimiter = ',')]
     pub(super) allow_cidrs: Vec<String>,
+    /// Trusted reverse-proxy IP/CIDR blocks whose `CF-Connecting-IP` / `X-Forwarded-For` headers are honored (env: GEMRELAY_BROKER_TRUSTED_PROXIES). Loopback is always trusted.
+    #[arg(long = "trusted-proxies", value_delimiter = ',')]
+    pub(super) trusted_proxies: Vec<String>,
     /// Loopback Chrome DevTools Protocol (CDP) port on this Chrome host (default 9222).
     #[arg(long)]
     pub(super) cdp_port: Option<u16>,

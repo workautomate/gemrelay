@@ -65,6 +65,7 @@ fn local_ops_reject_even_empty_forwarding_headers_and_public_host() {
         "CF-Connecting-IP",
         "X-Forwarded-For",
         "X-Forwarded-Host",
+        "X-Forwarded-Proto",
         "X-Real-IP",
         "True-Client-IP",
         "Via",
@@ -78,6 +79,12 @@ fn local_ops_reject_even_empty_forwarding_headers_and_public_host() {
         );
         assert!(!local_headers(&forwarded));
     }
+    let mut cross_site = headers.clone();
+    cross_site.insert("sec-fetch-site", "cross-site".parse().unwrap());
+    assert!(!local_headers(&cross_site));
+    let mut same_origin = headers.clone();
+    same_origin.insert("sec-fetch-site", "same-origin".parse().unwrap());
+    assert!(local_headers(&same_origin));
     headers.insert(HOST, "tunnel.example".parse().unwrap());
     assert!(!local_headers(&headers));
 }

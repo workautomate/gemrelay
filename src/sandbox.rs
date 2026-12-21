@@ -340,6 +340,11 @@ impl SandboxPath {
             let canonical_candidate = fs::canonicalize(&candidate)?;
             self.ensure_inside(&read_root.root, &canonical_candidate)?;
             self.ensure_not_protected(&canonical_candidate)?;
+            if has_sensitive_dir_segment(&canonical_candidate) {
+                return Err(SandboxError::ProtectedPath(strip_verbatim_prefix(
+                    &canonical_candidate,
+                )));
+            }
             return Ok(ReadablePath {
                 display_path: format_read_root_display(read_root, &canonical_candidate),
                 path: canonical_candidate,
@@ -368,6 +373,11 @@ impl SandboxPath {
                 .ensure_inside(&read_root.root, &canonical_candidate)
                 .is_ok()
             {
+                if has_sensitive_dir_segment(&canonical_candidate) {
+                    return Err(SandboxError::ProtectedPath(strip_verbatim_prefix(
+                        &canonical_candidate,
+                    )));
+                }
                 return Ok(ReadablePath {
                     display_path: format_read_root_display(read_root, &canonical_candidate),
                     path: canonical_candidate,
@@ -609,7 +619,25 @@ fn comparable_path(path: &Path) -> String {
     }
 }
 
+const SENSITIVE_DIR_SEGMENTS: [&str; 6] = [".ssh", ".aws", ".kube", ".gnupg", ".azure", ".gcloud"];
+
+/// Returns `true` when any path component matches a well-known credential directory
+/// (`.ssh`, `.aws`, `.kube`, `.gnupg`, `.azure`, `.gcloud`).
+pub fn has_sensitive_dir_segment(path: &Path) -> bool {
+    path.components().any(|component| {
+        if let Component::Normal(segment) = component {
+            let lower = segment.to_string_lossy().to_ascii_lowercase();
+            SENSITIVE_DIR_SEGMENTS.contains(&lower.as_str())
+        } else {
+            false
+        }
+    })
+}
+
 pub fn is_sensitive_filename(path: &Path) -> bool {
+    if has_sensitive_dir_segment(path) {
+        return true;
+    }
     let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
         return false;
     };
@@ -621,9 +649,18 @@ pub fn is_sensitive_filename(path: &Path) -> bool {
         || lower.starts_with("id_dsa")
         || lower.ends_with(".pem")
         || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
         || lower.ends_with(".key")
-        || lower == ".netrc"
-        || lower == ".git-credentials"
+        || matches!(
+            lower.as_str(),
+            ".netrc"
+                | "_netrc"
+                | ".git-credentials"
+                | ".npmrc"
+                | ".pypirc"
+                | "credentials.json"
+                | "application_default_credentials.json"
+        )
 }
 
 fn is_valid_alias(alias: &str) -> bool {
@@ -953,7 +990,7 @@ mod tests {
                 .is_ok()
         );
 
-        // Sensitive filenames
+        // Sensitive filenames & credential directory segments
         assert!(is_sensitive_filename(Path::new(".env")));
         assert!(is_sensitive_filename(Path::new(".ENV.local")));
         assert!(is_sensitive_filename(Path::new("id_rsa")));
@@ -961,7 +998,30 @@ mod tests {
         assert!(is_sensitive_filename(Path::new("cert.PEM")));
         assert!(is_sensitive_filename(Path::new("secret.key")));
         assert!(is_sensitive_filename(Path::new("bundle.p12")));
+        assert!(is_sensitive_filename(Path::new("bundle.pfx")));
+        assert!(is_sensitive_filename(Path::new(".npmrc")));
+        assert!(is_sensitive_filename(Path::new(".pypirc")));
+        assert!(is_sensitive_filename(Path::new("_netrc")));
+        assert!(is_sensitive_filename(Path::new("credentials.json")));
+        assert!(is_sensitive_filename(Path::new(
+            "application_default_credentials.json"
+        )));
+        assert!(is_sensitive_filename(Path::new("/home/u/.ssh/config")));
+        assert!(is_sensitive_filename(Path::new("/home/u/.aws/credentials")));
+        assert!(is_sensitive_filename(Path::new("/home/u/.kube/config")));
         assert!(!is_sensitive_filename(Path::new("screenshot.png")));
+
+        // Extra read roots always block credential directories as defense-in-depth.
+        fs::create_dir_all(shots.join(".ssh")).unwrap();
+        fs::write(shots.join(".ssh/config"), "Host *").unwrap();
+        assert!(matches!(
+            sandbox.resolve_existing_readable("@shots/.ssh/config"),
+            Err(SandboxError::ProtectedPath(_))
+        ));
+        assert!(matches!(
+            sandbox.resolve_existing_readable(shots.join(".ssh/config")),
+            Err(SandboxError::ProtectedPath(_))
+        ));
     }
 
     #[cfg(unix)]

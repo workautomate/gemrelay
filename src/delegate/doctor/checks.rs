@@ -8,6 +8,121 @@ use super::{
 };
 use DoctorCheckStatus::{Fail, Pass, Skip, Warn};
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct NetworkProxyEnv {
+    pub http_proxy: Option<String>,
+    pub https_proxy: Option<String>,
+    pub all_proxy: Option<String>,
+    pub no_proxy: Option<String>,
+    pub tun_interfaces: Vec<String>,
+}
+
+impl NetworkProxyEnv {
+    pub(super) fn active_proxy_vars(&self) -> Vec<&'static str> {
+        let mut vars = Vec::new();
+        if self.http_proxy.is_some() {
+            vars.push("HTTP_PROXY");
+        }
+        if self.https_proxy.is_some() {
+            vars.push("HTTPS_PROXY");
+        }
+        if self.all_proxy.is_some() {
+            vars.push("ALL_PROXY");
+        }
+        vars
+    }
+}
+
+pub(super) fn missing_loopback_no_proxy(no_proxy: Option<&str>) -> Vec<&'static str> {
+    let entries: Vec<String> = no_proxy
+        .unwrap_or("")
+        .split(',')
+        .map(|item| item.trim().to_ascii_lowercase())
+        .filter(|item| !item.is_empty())
+        .collect();
+    let has = |needle: &str| {
+        entries
+            .iter()
+            .any(|e| e == needle || e == "*" || (needle == "::1" && e == "[::1]"))
+    };
+    let mut missing = Vec::new();
+    for required in ["127.0.0.1", "localhost", "::1"] {
+        if !has(required) {
+            missing.push(required);
+        }
+    }
+    missing
+}
+
+pub(super) fn network_proxy_check(env: &NetworkProxyEnv) -> Option<DoctorCheck> {
+    let proxy_vars = env.active_proxy_vars();
+    let has_proxy = !proxy_vars.is_empty();
+    let has_tun = !env.tun_interfaces.is_empty();
+    if !has_proxy && !has_tun {
+        return None;
+    }
+
+    if has_proxy && has_tun {
+        let missing = missing_loopback_no_proxy(env.no_proxy.as_deref());
+        let missing_note = if missing.is_empty() {
+            String::new()
+        } else {
+            format!("; NO_PROXY missing {}", missing.join(","))
+        };
+        return Some(check(
+            "network_proxy",
+            Warn,
+            format!(
+                "both proxy env ({}) and TUN adapter ({}) are active{missing_note}",
+                proxy_vars.join(", "),
+                env.tun_interfaces.join(", ")
+            ),
+            Some(
+                "Avoid mixing TUN mode with HTTP_PROXY/HTTPS_PROXY/ALL_PROXY, and set NO_PROXY=127.0.0.1,localhost,::1 so loopback gateway, Chrome CDP, and LAN broker connections are not hijacked."
+                    .into(),
+            ),
+        ));
+    }
+
+    if has_proxy {
+        let missing = missing_loopback_no_proxy(env.no_proxy.as_deref());
+        if !missing.is_empty() {
+            return Some(check(
+                "network_proxy",
+                Warn,
+                format!(
+                    "proxy env ({}) is set but NO_PROXY is missing {}",
+                    proxy_vars.join(", "),
+                    missing.join(", ")
+                ),
+                Some(
+                    "Set NO_PROXY=127.0.0.1,localhost,::1 (plus your LAN broker subnet if used) so loopback gateway/CDP and direct LAN broker traffic bypass the proxy."
+                        .into(),
+                ),
+            ));
+        }
+        return Some(check(
+            "network_proxy",
+            Pass,
+            format!(
+                "proxy env ({}) configured with loopback NO_PROXY exclusions",
+                proxy_vars.join(", ")
+            ),
+            None,
+        ));
+    }
+
+    Some(check(
+        "network_proxy",
+        Pass,
+        format!(
+            "TUN interface detected ({}); no conflicting HTTP_PROXY/HTTPS_PROXY env vars",
+            env.tun_interfaces.join(", ")
+        ),
+        None,
+    ))
+}
+
 const CDP_CHECKS: [&str; 4] = [
     "gemini_tab",
     "gemini_language",
@@ -23,12 +138,24 @@ pub(super) struct TunnelProbe {
     pub source: Option<String>,
 }
 
+#[cfg(test)]
 pub(super) fn build_doctor_report(
     opts: &DoctorOptions,
     health_res: Result<HealthResponse, String>,
     tunnel_res: Option<TunnelProbe>,
     cdp_res: Option<Result<CdpProbeResult, String>>,
     broker_res: Option<Result<BrokerHealthResponse, String>>,
+) -> DoctorReport {
+    build_doctor_report_with_proxy(opts, health_res, tunnel_res, cdp_res, broker_res, None)
+}
+
+pub(super) fn build_doctor_report_with_proxy(
+    opts: &DoctorOptions,
+    health_res: Result<HealthResponse, String>,
+    tunnel_res: Option<TunnelProbe>,
+    cdp_res: Option<Result<CdpProbeResult, String>>,
+    broker_res: Option<Result<BrokerHealthResponse, String>>,
+    proxy_env: Option<NetworkProxyEnv>,
 ) -> DoctorReport {
     let effective_tunnel = tunnel_res
         .filter(|t| t.active)
@@ -71,6 +198,9 @@ pub(super) fn build_doctor_report(
         append_broker_checks(&mut checks, opts, broker_res.as_ref());
     } else {
         append_cdp_checks(&mut checks, opts, cdp_res.as_ref());
+    }
+    if let Some(proxy_check) = proxy_env.as_ref().and_then(network_proxy_check) {
+        checks.push(proxy_check);
     }
     let ok = !checks.iter().any(|c| c.status == Fail);
     let next_steps = checks
@@ -888,5 +1018,48 @@ mod tests {
             "https://broker.example.org"
         );
         assert_eq!(json["tunnel"]["source"], "broker_health");
+    }
+
+    #[test]
+    fn network_proxy_check_warns_on_missing_no_proxy_and_tun_conflicts() {
+        assert!(network_proxy_check(&NetworkProxyEnv::default()).is_none());
+
+        let missing_no_proxy = NetworkProxyEnv {
+            https_proxy: Some("http://127.0.0.1:7890".into()),
+            ..Default::default()
+        };
+        let warn = network_proxy_check(&missing_no_proxy).unwrap();
+        assert_eq!(warn.name, "network_proxy");
+        assert_eq!(warn.status, Warn);
+        assert!(warn.detail.contains("HTTPS_PROXY"));
+        assert!(warn.detail.contains("127.0.0.1"));
+        assert!(warn.hint.as_deref().unwrap().contains("NO_PROXY"));
+
+        let clean_proxy = NetworkProxyEnv {
+            http_proxy: Some("http://127.0.0.1:7890".into()),
+            no_proxy: Some("127.0.0.1, localhost, [::1]".into()),
+            ..Default::default()
+        };
+        let ok = network_proxy_check(&clean_proxy).unwrap();
+        assert_eq!(ok.status, Pass);
+        assert!(ok.hint.is_none());
+
+        let tun_conflict = NetworkProxyEnv {
+            https_proxy: Some("http://127.0.0.1:7890".into()),
+            no_proxy: Some("127.0.0.1,localhost,::1".into()),
+            tun_interfaces: vec!["mihomo".into()],
+            ..Default::default()
+        };
+        let conflict = network_proxy_check(&tun_conflict).unwrap();
+        assert_eq!(conflict.status, Warn);
+        assert!(conflict.detail.contains("mihomo"));
+        assert!(conflict.hint.as_deref().unwrap().contains("TUN"));
+
+        let tun_only = NetworkProxyEnv {
+            tun_interfaces: vec!["sing-box".into()],
+            ..Default::default()
+        };
+        let tun_ok = network_proxy_check(&tun_only).unwrap();
+        assert_eq!(tun_ok.status, Pass);
     }
 }
